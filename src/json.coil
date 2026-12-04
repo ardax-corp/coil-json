@@ -39,6 +39,19 @@ class Store {
 // searched in order.
 const INDEXED: int = 32;
 
+// The store of every value made by `JsonValue::null` .. `from_string`:
+// such a value keeps its payload in its own fields, so it needs no nodes.
+static let NO_NODES: readonly Store = readonly Store::with_capacity(0);
+
+// Appends the bytes of ASCII `word`.
+fn append_word(Vec<byte> out, string word) {
+    let i = 0;
+    while i < word.len() {
+        out.push(word[i]);
+        i = i + 1;
+    }
+}
+
 impl Store {
     pub static fn with_capacity(int n) -> Store {
         let cap = n;
@@ -224,7 +237,9 @@ impl Store {
 /// assert!(tags.at(1).map_or("", fn (JsonValue t) => t.as_str().unwrap_or("")) == "lang");
 /// ```
 class JsonValue {
-    store: Store,
+    // The decoded document's nodes; `NO_NODES` for a value made by
+    // `null`, `from_bool` .. `from_string`, whose `idx` is `-1`.
+    store: readonly Store,
     idx: int,
     tag: int,
     /// The boolean payload. Meaningful only when `is_bool()`; prefer `as_bool`.
@@ -282,7 +297,7 @@ class Parser {
 
 impl JsonValue {
     // Internal: a handle on node `idx` of `store`, used by the decoder.
-    pub static fn wrap(Store store, int idx) -> JsonValue {
+    pub static fn wrap(readonly Store store, int idx) -> JsonValue {
         return new JsonValue(
             store,
             idx,
@@ -306,16 +321,12 @@ impl JsonValue {
     /// assert!(Json::strict().encode_str(v).unwrap_or("") == "null");
     /// ```
     pub static fn null() -> JsonValue {
-        let st = Store::new();
-        let idx = st.add(0, false, 0, 0.0, "", "");
-        return JsonValue::wrap(st, idx);
+        return new JsonValue(NO_NODES, -1, 0, false, 0, 0.0, "");
     }
 
     /// A JSON boolean (`true` or `false`).
     pub static fn from_bool(bool flag) -> JsonValue {
-        let st = Store::new();
-        let idx = st.add(1, flag, 0, 0.0, "", "");
-        return JsonValue::wrap(st, idx);
+        return new JsonValue(NO_NODES, -1, 1, flag, 0, 0.0, "");
     }
 
     /// A JSON integer.
@@ -330,9 +341,7 @@ impl JsonValue {
     /// assert!(Json::strict().encode_str(v).unwrap_or("") == "-7");
     /// ```
     pub static fn from_int(int n) -> JsonValue {
-        let st = Store::new();
-        let idx = st.add(2, false, n, 0.0, "", "");
-        return JsonValue::wrap(st, idx);
+        return new JsonValue(NO_NODES, -1, 2, false, n, 0.0, "");
     }
 
     /// A JSON float.
@@ -340,9 +349,7 @@ impl JsonValue {
     /// Encoding a non-finite float (`inf`, `NaN`) fails with
     /// `JsonError::Number`, since JSON cannot represent it.
     pub static fn from_float(float x) -> JsonValue {
-        let st = Store::new();
-        let idx = st.add(3, false, 0, x, "", "");
-        return JsonValue::wrap(st, idx);
+        return new JsonValue(NO_NODES, -1, 3, false, 0, x, "");
     }
 
     /// A JSON string. Encoding escapes quotes, backslashes and control
@@ -357,9 +364,7 @@ impl JsonValue {
     /// assert!(Json::strict().encode_str(v).unwrap_or("") == "\"say \\\"hi\\\"\"");
     /// ```
     pub static fn from_string(string s) -> JsonValue {
-        let st = Store::new();
-        let idx = st.add(4, false, 0, 0.0, s, "");
-        return JsonValue::wrap(st, idx);
+        return new JsonValue(NO_NODES, -1, 4, false, 0, 0.0, s);
     }
 
     /// Returns `true` for `null`.
@@ -401,12 +406,18 @@ impl JsonValue {
     /// Number of elements of an array. Use only when `is_array()`: on any
     /// other value the result is meaningless.
     pub fn array_len() -> int {
+        if self.tag != 5 {
+            return 0;
+        }
         return self.store.ints[self.idx];
     }
 
     /// Number of members of an object, duplicates included. Use only when
     /// `is_object()`: on any other value the result is meaningless.
     pub fn object_len() -> int {
+        if self.tag != 6 {
+            return 0;
+        }
         return self.store.ints[self.idx];
     }
 
@@ -720,6 +731,28 @@ impl JsonValue {
         return ();
     }
 
+    // A value made by `null` .. `from_string`, from its own fields.
+    fn emit_scalar(Vec<byte> out) -> Result<(), JsonError> {
+        if self.tag == 0 {
+            append_word(out, "null");
+            return ();
+        }
+        if self.tag == 1 {
+            append_word(out, if self.flag { "true" } else { "false" });
+            return ();
+        }
+        if self.tag == 2 {
+            self.append_int(out, self.i);
+            return ();
+        }
+        if self.tag == 3 {
+            self.append_float(out, self.f)?;
+            return ();
+        }
+        self.append_string(out, self.s);
+        return ();
+    }
+
     fn emit_idx(Vec<byte> out, int idx) -> Result<(), JsonError> {
         let tag = self.store.tags[idx];
         if tag == 0 {
@@ -796,6 +829,9 @@ impl JsonValue {
     /// Fails with `JsonError::Number` on a non-finite float; `out` may then
     /// hold a partial encoding.
     pub fn emit(Vec<byte> out) -> Result<(), JsonError> {
+        if self.idx < 0 {
+            return self.emit_scalar(out)?;
+        }
         return self.emit_idx(out, self.idx)?;
     }
 
