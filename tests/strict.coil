@@ -221,3 +221,26 @@ test("long runs around escapes") {
     let v = must_decode("\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN\\nabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN\"");
     assert!(v.is_string() && v.s == "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN\nabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN", "long runs");
 }
+
+test("made values encode from their own fields") {
+    assert!(must_encode(JsonValue::null()) == "null");
+    assert!(must_encode(JsonValue::from_bool(true)) == "true");
+    assert!(must_encode(JsonValue::from_bool(false)) == "false");
+    assert!(must_encode(JsonValue::from_int(-7)) == "-7");
+    assert!(must_encode(JsonValue::from_float(1.5)) == "1.5");
+    assert!(must_encode(JsonValue::from_string("a\"b")) == "\"a\\\"b\"");
+}
+
+test("made values have no elements or members") {
+    let n = JsonValue::from_int(7);
+    assert!(n.array_len() == 0 && n.object_len() == 0);
+    assert!(n.at(0).is_none() && n.get("a").is_none());
+    assert!(n.items().len() == 0 && n.keys().len() == 0);
+}
+
+test("a write to one null leaves the next null alone") {
+    let a = JsonValue::null();
+    a.i = 5;
+    let b = JsonValue::null();
+    assert!(b.i == 0 && b.is_null());
+}
