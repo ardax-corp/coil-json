@@ -1,47 +1,14 @@
 // JSON (RFC 8259) encode and decode in pure Coil, plus a JSONC parse mode.
 //
-// `Json` is the codec, `JsonValue` a handle on a decoded or built value, and
-// `JsonError` the failure with a 1-based line and column.
-// Named-module recursive `Vec<JsonValue>` does not unify (`JsonValue` vs
-// `json::JsonValue`), so the tree is an arena of primitive vecs (`Store`) and a
-// `JsonValue` is a (store, idx) handle.
-use string::{from_bytes, to_bytes, format};
+// `Json` is the codec, `JsonValue` a decoded or built value, and `JsonError`
+// the failure with a 1-based line and column. A decoded document is a tree:
+// each array or object `JsonValue` holds its children in `Vec`s.
+use string::{from_bytes, to_bytes, format, slice_bytes};
 use key_index::{table as ki_table, probe as ki_probe, insert as ki_insert};
 
-// Internal arena storage behind `JsonValue`; not meant to be used directly.
-class Store {
-    pub tags: Vec<int>,
-    pub flags: Vec<bool>,
-    pub ints: Vec<int>,
-    pub floats: Vec<float>,
-    pub strs: Vec<string>,
-    pub keys: Vec<string>,
-    pub first: Vec<int>,
-    last: Vec<int>,
-    pub next: Vec<int>,
-    // Member index of the objects with at least `INDEXED` members (their
-    // `flags` entry is set): one `key_index` table for the whole store,
-    // keyed by the member's key hash mixed with its object; each slot's
-    // object and member node.
-    ix: Vec<int>,
-    ix_hashes: Vec<int>,
-    ix_live: Vec<int>,
-    ix_obj: Vec<int>,
-    ix_node: Vec<int>,
-    // Element index of the arrays with at least `INDEXED` elements (their
-    // `flags` entry is set): their element nodes in order, one run per
-    // array, which starts at the array's `last` entry once it is decoded.
-    elems: Vec<int>,
-}
-
-// Objects with this many members get a member index when decoded, and
-// arrays with this many elements an element index; smaller ones are
-// searched in order.
+// Objects with this many members get a member index when decoded; smaller
+// ones are searched in order.
 const INDEXED: int = 32;
-
-// The store of every value made by `JsonValue::null` .. `from_string`:
-// such a value keeps its payload in its own fields, so it needs no nodes.
-static let NO_NODES: readonly Store = readonly Store::with_capacity(0);
 
 // Appends the bytes of ASCII `word`.
 fn append_word(Vec<byte> out, string word) {
@@ -52,167 +19,24 @@ fn append_word(Vec<byte> out, string word) {
     }
 }
 
-impl Store {
-    pub static fn with_capacity(int n) -> Store {
-        let cap = n;
-        if cap < 4 {
-            cap = 4;
-        }
-        let tags: Vec<int> = Vec::with_capacity(cap);
-        let flags: Vec<bool> = Vec::with_capacity(cap);
-        let ints: Vec<int> = Vec::with_capacity(cap);
-        let floats: Vec<float> = Vec::with_capacity(cap);
-        let strs: Vec<string> = Vec::with_capacity(cap);
-        let keys: Vec<string> = Vec::with_capacity(cap);
-        let first: Vec<int> = Vec::with_capacity(cap);
-        let last: Vec<int> = Vec::with_capacity(cap);
-        let next: Vec<int> = Vec::with_capacity(cap);
-        return new Store(
-            tags,
-            flags,
-            ints,
-            floats,
-            strs,
-            keys,
-            first,
-            last,
-            next,
-            ki_table(0),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
-    }
-
-    pub static fn new() -> Store {
-        return Store::with_capacity(4);
-    }
-
-    pub fn add(int tag, bool flag, int n, float x, string s, string key) -> int {
-        let idx = self.tags.len();
-        self.tags.push(tag);
-        self.flags.push(flag);
-        self.ints.push(n);
-        self.floats.push(x);
-        self.strs.push(s);
-        self.keys.push(key);
-        self.first.push(-1);
-        self.last.push(-1);
-        self.next.push(-1);
-        return idx;
-    }
-
-    pub fn attach(int parent, int child) {
-        if self.first[parent] < 0 {
-            self.first[parent] = child;
-            self.last[parent] = child;
-        } else {
-            self.next[self.last[parent]] = child;
-            self.last[parent] = child;
-        }
-    }
-
-    // The probe hash of member `key` of object `obj`.
-    static fn member_hash(int obj, string key) -> int {
-        return key.hash() ^ (obj * 40503);
-    }
-
-    // Member `key` of indexed object `obj` (its node), or `-1`.
-    pub fn find_member(int obj, string key) -> int {
-        let h = Store::member_hash(obj, key);
-        let s = ki_probe(self.ix, self.ix_hashes, h, -1);
-        while s >= 0 && (self.ix_obj[s] != obj || self.keys[self.ix_node[s]] != key) {
-            s = ki_probe(self.ix, self.ix_hashes, h, s);
-        }
-        if s < 0 {
-            return -1;
-        }
-        return self.ix_node[s];
-    }
-
-    // Member `key` of object `obj` (the first one when keys repeat), or
-    // `-1`.
-    pub fn member(int obj, string key) -> int {
-        if self.flags[obj] {
-            return self.find_member(obj, key);
-        }
-        let c = self.first[obj];
-        while c >= 0 && self.keys[c] != key {
-            c = self.next[c];
-        }
-        return c;
-    }
-
-    // Index the members of object `obj`; a repeated key keeps its first
-    // member, as a search in member order finds.
-    pub fn index_object(int obj) {
-        let c = self.first[obj];
-        while c >= 0 {
-            let key = self.keys[c];
-            if self.find_member(obj, key) < 0 {
-                let _ = ki_insert(
-                    self.ix,
-                    self.ix_hashes,
-                    self.ix_live,
-                    Store::member_hash(obj, key),
-                );
-                self.ix_obj.push(obj);
-                self.ix_node.push(c);
-            }
-            c = self.next[c];
-        }
-        self.flags[obj] = true;
-    }
-
-    // Index the elements of decoded array `arr`: `at` reads them by
-    // position. Its `last` entry is no longer needed for appending, so it
-    // holds where the array's run in `elems` starts.
-    pub fn index_array(int arr) {
-        self.last[arr] = self.elems.len();
-        let c = self.first[arr];
-        while c >= 0 {
-            self.elems.push(c);
-            c = self.next[c];
-        }
-        self.flags[arr] = true;
-    }
-
-    // Element `i` of indexed array `arr` (its node); `i` is in range.
-    pub fn element(int arr, int i) -> int {
-        return self.elems[self.last[arr] + i];
-    }
-
-    // The nodes of the elements of an array or the members of an object, in
-    // document order.
-    pub fn children(int idx) -> Vec<int> {
-        let out: Vec<int> = Vec::with_capacity(self.ints[idx]);
-        let c = self.first[idx];
-        while c >= 0 {
-            out.push(c);
-            c = self.next[c];
-        }
-        return out;
-    }
-
-    pub fn count_children(int idx) -> int {
-        let n = 0;
-        let c = self.first[idx];
-        while c >= 0 {
-            n = n + 1;
-            c = self.next[c];
-        }
-        return n;
-    }
+// The children of an array or object `JsonValue`; `None` for a scalar.
+enum Kids {
+    None,
+    // An array's elements.
+    Arr(Vec<JsonValue>),
+    // An object's member names and values, in document order.
+    Obj(Vec<string>, Vec<JsonValue>),
+    // An object with at least `INDEXED` members: names, values, a
+    // `key_index` table with the hash of each indexed name, and the member
+    // each slot stands for (a repeated name keeps its first member).
+    Indexed(Vec<string>, Vec<JsonValue>, Vec<int>, Vec<int>, Vec<int>),
 }
 
 /// A JSON value: null, bool, int, float, string, array or object.
 ///
-/// `JsonValue` is a handle on one node of a decoded tree (or of a scalar built
-/// with `null` / `from_*`), not an enum. Ask its type with the `is_*`
-/// predicates, read scalars with `as_str` / `as_int` / `as_float` /
-/// `as_bool`, and walk containers with `get`, `at` and `keys`.
+/// Ask its type with the `is_*` predicates, read scalars with `as_str` /
+/// `as_int` / `as_float` / `as_bool`, and walk containers with `get`, `at`,
+/// `items` and `keys`.
 ///
 /// Objects keep their members in document order, and duplicate keys are kept
 /// (`get` returns the first). A number token with no `.`, `e` or `E` that fits
@@ -237,10 +61,6 @@ impl Store {
 /// assert!(tags.at(1).map_or("", fn (JsonValue t) => t.as_str().unwrap_or("")) == "lang");
 /// ```
 class JsonValue {
-    // The decoded document's nodes; `NO_NODES` for a value made by
-    // `null`, `from_bool` .. `from_string`, whose `idx` is `-1`.
-    store: readonly Store,
-    idx: int,
     tag: int,
     /// The boolean payload. Meaningful only when `is_bool()`; prefer `as_bool`.
     pub flag: bool,
@@ -250,6 +70,7 @@ class JsonValue {
     pub f: float,
     /// The string payload. Meaningful only when `is_string()`; prefer `as_str`.
     pub s: string,
+    kids: Kids,
 }
 
 /// Why a decode or encode failed.
@@ -288,25 +109,21 @@ enum JsonError {
 // Internal parser state used by `Json::decode`; not meant to be used directly.
 class Parser {
     bytes: Vec<byte>,
+    // `bytes` as a string when they are valid UTF-8 (`has_text`): a string
+    // with no escapes is then a slice of it, never copied byte by byte.
+    text: string,
+    has_text: bool,
     i: int,
     pub line: int,
     pub col: int,
-    pub store: Store,
     jsonc: bool,
 }
 
 impl JsonValue {
-    // Internal: a handle on node `idx` of `store`, used by the decoder.
-    pub static fn wrap(readonly Store store, int idx) -> JsonValue {
-        return new JsonValue(
-            store,
-            idx,
-            store.tags[idx],
-            store.flags[idx],
-            store.ints[idx],
-            store.floats[idx],
-            store.strs[idx],
-        );
+    // Internal: an array (tag 5) or object (tag 6) holding `kids`, made by
+    // the decoder.
+    pub static fn container(int tag, Kids kids) -> JsonValue {
+        return new JsonValue(tag, false, 0, 0.0, "", kids);
     }
 
     /// The JSON `null` value.
@@ -321,12 +138,12 @@ impl JsonValue {
     /// assert!(Json::strict().encode_str(v).unwrap_or("") == "null");
     /// ```
     pub static fn null() -> JsonValue {
-        return new JsonValue(NO_NODES, -1, 0, false, 0, 0.0, "");
+        return new JsonValue(0, false, 0, 0.0, "", Kids::None);
     }
 
     /// A JSON boolean (`true` or `false`).
     pub static fn from_bool(bool flag) -> JsonValue {
-        return new JsonValue(NO_NODES, -1, 1, flag, 0, 0.0, "");
+        return new JsonValue(1, flag, 0, 0.0, "", Kids::None);
     }
 
     /// A JSON integer.
@@ -341,7 +158,7 @@ impl JsonValue {
     /// assert!(Json::strict().encode_str(v).unwrap_or("") == "-7");
     /// ```
     pub static fn from_int(int n) -> JsonValue {
-        return new JsonValue(NO_NODES, -1, 2, false, n, 0.0, "");
+        return new JsonValue(2, false, n, 0.0, "", Kids::None);
     }
 
     /// A JSON float.
@@ -349,7 +166,7 @@ impl JsonValue {
     /// Encoding a non-finite float (`inf`, `NaN`) fails with
     /// `JsonError::Number`, since JSON cannot represent it.
     pub static fn from_float(float x) -> JsonValue {
-        return new JsonValue(NO_NODES, -1, 3, false, 0, x, "");
+        return new JsonValue(3, false, 0, x, "", Kids::None);
     }
 
     /// A JSON string. Encoding escapes quotes, backslashes and control
@@ -364,7 +181,7 @@ impl JsonValue {
     /// assert!(Json::strict().encode_str(v).unwrap_or("") == "\"say \\\"hi\\\"\"");
     /// ```
     pub static fn from_string(string s) -> JsonValue {
-        return new JsonValue(NO_NODES, -1, 4, false, 0, 0.0, s);
+        return new JsonValue(4, false, 0, 0.0, s, Kids::None);
     }
 
     /// Returns `true` for `null`.
@@ -406,19 +223,26 @@ impl JsonValue {
     /// Number of elements of an array. Use only when `is_array()`: on any
     /// other value the result is meaningless.
     pub fn array_len() -> int {
-        if self.tag != 5 {
-            return 0;
-        }
-        return self.store.ints[self.idx];
+        return match self.kids {
+            Kids::Arr(xs) => xs.len(),
+            default => 0,
+        };
     }
 
     /// Number of members of an object, duplicates included. Use only when
     /// `is_object()`: on any other value the result is meaningless.
     pub fn object_len() -> int {
-        if self.tag != 6 {
-            return 0;
-        }
-        return self.store.ints[self.idx];
+        return match self.kids {
+            Kids::Obj(ks, vs) => ks.len(),
+            Kids::Indexed(
+                ks,
+                vs,
+                table,
+                hashes,
+                slots,
+            ) => ks.len(),
+            default => 0,
+        };
     }
 
     /// Member `key` of an object (the first one when keys repeat).
@@ -435,19 +259,42 @@ impl JsonValue {
     /// assert!(v.get("b").is_none());
     /// ```
     pub fn get(string key) -> Option<JsonValue> {
-        if self.tag != 6 {
-            return Option::None;
-        }
-        let m = self.store.member(self.idx, key);
-        if m < 0 {
-            return Option::None;
-        }
-        return Option::Some(JsonValue::wrap(self.store, m));
+        return match self.kids {
+            Kids::Obj(ks, vs) => {
+                let n = ks.len();
+                let i = 0;
+                while i < n && ks[i] != key {
+                    i = i + 1;
+                }
+                if i < n {
+                    Option::Some(vs[i])
+                } else {
+                    Option::None
+                }
+            },
+            Kids::Indexed(
+                ks,
+                vs,
+                table,
+                hashes,
+                slots,
+            ) => {
+                let h = key.hash();
+                let s = ki_probe(table, hashes, h, -1);
+                while s >= 0 && ks[slots[s]] != key {
+                    s = ki_probe(table, hashes, h, s);
+                }
+                if s >= 0 {
+                    Option::Some(vs[slots[s]])
+                } else {
+                    Option::None
+                }
+            },
+            default => Option::None,
+        };
     }
 
-    /// Element `i` (0-based) of an array. Constant time on a decoded array
-    /// of 32 or more elements; a smaller one is searched from its start. To
-    /// visit every element, `items()` is linear.
+    /// Element `i` (0-based) of an array, in constant time.
     ///
     /// Returns `None` when `i` is out of range or this is not an array.
     ///
@@ -461,30 +308,18 @@ impl JsonValue {
     /// assert!(v.at(2).is_none());
     /// ```
     pub fn at(int i) -> Option<JsonValue> {
-        if self.tag != 5 || i < 0 {
-            return Option::None;
-        }
-        if self.store.flags[self.idx] {
-            if i >= self.store.ints[self.idx] {
-                return Option::None;
-            }
-            return Option::Some(JsonValue::wrap(self.store, self.store.element(self.idx, i)));
-        }
-        let c = self.store.first[self.idx];
-        let n = 0;
-        while c >= 0 {
-            if n == i {
-                return Option::Some(JsonValue::wrap(self.store, c));
-            }
-            n = n + 1;
-            c = self.store.next[c];
-        }
-        return Option::None;
+        return match self.kids {
+            Kids::Arr(xs) => if i >= 0 && i < xs.len() {
+                Option::Some(xs[i])
+            } else {
+                Option::None
+            },
+            default => Option::None,
+        };
     }
 
     /// The elements of an array, or the member values of an object, in
     /// document order (pair them with `keys()` for an object's names).
-    /// Walking a whole array this way takes time linear in its length.
     ///
     /// Returns an empty `Vec` for any other value.
     ///
@@ -501,14 +336,18 @@ impl JsonValue {
     /// assert!(sum == 6);
     /// ```
     pub fn items() -> Vec<JsonValue> {
-        let out: Vec<JsonValue> = Vec::new();
-        if self.tag != 5 && self.tag != 6 {
-            return out;
-        }
-        for c in self.store.children(self.idx) {
-            out.push(JsonValue::wrap(self.store, c));
-        }
-        return out;
+        return match self.kids {
+            Kids::Arr(xs) => xs,
+            Kids::Obj(ks, vs) => vs,
+            Kids::Indexed(
+                ks,
+                vs,
+                table,
+                hashes,
+                slots,
+            ) => vs,
+            default => Vec::new(),
+        };
     }
 
     /// Member names of an object in document order, duplicates included.
@@ -525,16 +364,17 @@ impl JsonValue {
     /// assert!(ks.len() == 2 && ks[0] == "b" && ks[1] == "a");
     /// ```
     pub fn keys() -> Vec<string> {
-        let out: Vec<string> = Vec::new();
-        if self.tag != 6 {
-            return out;
-        }
-        let c = self.store.first[self.idx];
-        while c >= 0 {
-            out.push(self.store.keys[c]);
-            c = self.store.next[c];
-        }
-        return out;
+        return match self.kids {
+            Kids::Obj(ks, vs) => ks,
+            Kids::Indexed(
+                ks,
+                vs,
+                table,
+                hashes,
+                slots,
+            ) => ks,
+            default => Vec::new(),
+        };
     }
 
     /// The string, or `None` when this is not a string.
@@ -728,100 +568,7 @@ impl JsonValue {
             out.push("." as byte);
             out.push("0" as byte);
         }
-        return ();
-    }
-
-    // A value made by `null` .. `from_string`, from its own fields.
-    fn emit_scalar(Vec<byte> out) -> Result<(), JsonError> {
-        if self.tag == 0 {
-            append_word(out, "null");
-            return ();
-        }
-        if self.tag == 1 {
-            append_word(out, if self.flag { "true" } else { "false" });
-            return ();
-        }
-        if self.tag == 2 {
-            self.append_int(out, self.i);
-            return ();
-        }
-        if self.tag == 3 {
-            self.append_float(out, self.f)?;
-            return ();
-        }
-        self.append_string(out, self.s);
-        return ();
-    }
-
-    fn emit_idx(Vec<byte> out, int idx) -> Result<(), JsonError> {
-        let tag = self.store.tags[idx];
-        if tag == 0 {
-            out.push("n" as byte);
-            out.push("u" as byte);
-            out.push("l" as byte);
-            out.push("l" as byte);
-            return ();
-        }
-        if tag == 1 {
-            if self.store.flags[idx] {
-                out.push("t" as byte);
-                out.push("r" as byte);
-                out.push("u" as byte);
-                out.push("e" as byte);
-            } else {
-                out.push("f" as byte);
-                out.push("a" as byte);
-                out.push("l" as byte);
-                out.push("s" as byte);
-                out.push("e" as byte);
-            }
-            return ();
-        }
-        if tag == 2 {
-            self.append_int(out, self.store.ints[idx]);
-            return ();
-        }
-        if tag == 3 {
-            self.append_float(out, self.store.floats[idx])?;
-            return ();
-        }
-        if tag == 4 {
-            self.append_string(out, self.store.strs[idx]);
-            return ();
-        }
-        if tag == 5 {
-            out.push("[" as byte);
-            let c = self.store.first[idx];
-            let first = true;
-            while c >= 0 {
-                if !first {
-                    out.push("," as byte);
-                }
-                first = false;
-                self.emit_idx(out, c)?;
-                c = self.store.next[c];
-            }
-            out.push("]" as byte);
-            return ();
-        }
-        if tag == 6 {
-            out.push("{" as byte);
-            let c = self.store.first[idx];
-            let first = true;
-            while c >= 0 {
-                if !first {
-                    out.push("," as byte);
-                }
-                first = false;
-                self.append_string(out, self.store.keys[c]);
-                out.push(":" as byte);
-                self.emit_idx(out, c)?;
-                c = self.store.next[c];
-            }
-            out.push("}" as byte);
-            return ();
-        }
-        raise JsonError::Invalid { line: 1, column: 1 };
+        return;
     }
 
     /// Appends the compact encoding of this value to `out`.
@@ -829,19 +576,66 @@ impl JsonValue {
     /// Fails with `JsonError::Number` on a non-finite float; `out` may then
     /// hold a partial encoding.
     pub fn emit(Vec<byte> out) -> Result<(), JsonError> {
-        if self.idx < 0 {
-            return self.emit_scalar(out)?;
+        if self.tag == 0 {
+            append_word(out, "null");
+            return;
         }
-        return self.emit_idx(out, self.idx)?;
+        if self.tag == 1 {
+            append_word(
+                out,
+                if self.flag {
+                    "true"
+                } else {
+                    "false"
+                },
+            );
+            return;
+        }
+        if self.tag == 2 {
+            self.append_int(out, self.i);
+            return;
+        }
+        if self.tag == 3 {
+            self.append_float(out, self.f)?;
+            return;
+        }
+        if self.tag == 4 {
+            self.append_string(out, self.s);
+            return;
+        }
+        if self.tag == 5 {
+            out.push("[" as byte);
+            let first = true;
+            for x in self.items() {
+                if !first {
+                    out.push("," as byte);
+                }
+                first = false;
+                x.emit(out)?;
+            }
+            out.push("]" as byte);
+            return;
+        }
+        out.push("{" as byte);
+        let ks = self.keys();
+        let vs = self.items();
+        let k = 0;
+        while k < ks.len() {
+            if k > 0 {
+                out.push("," as byte);
+            }
+            self.append_string(out, ks[k]);
+            out.push(":" as byte);
+            vs[k].emit(out)?;
+            k = k + 1;
+        }
+        out.push("}" as byte);
+        return;
     }
 
     /// The compact encoding of this value, as `Json::encode` returns it.
     pub fn encode_buf() -> Result<Vec<byte>, JsonError> {
-        let n = self.store.tags.len() * 8;
-        if n < 16 {
-            n = 16;
-        }
-        let out: Vec<byte> = Vec::with_capacity(n);
+        let out: Vec<byte> = Vec::with_capacity(64);
         self.emit(out)?;
         return out;
     }
@@ -904,7 +698,6 @@ impl Parser {
         return self.bytes[self.i];
     }
 
-    // Coil `&&` / `||` evaluate both sides; never pair `at_end` with `cur()` in one expr.
     fn peek_eq(byte c) -> bool {
         if self.at_end() {
             return false;
@@ -933,18 +726,27 @@ impl Parser {
         return i;
     }
 
+    // Skips whitespace, and in JSONC mode comments too.
     pub fn skip_ws() -> Result<(), JsonError> {
         let b = self.bytes;
+        let n = b.len();
         let i = self.i;
-        while i < b.len() {
+        while i < n {
             let c = b[i];
-            if c == " " || c == "\t" || c == "\n" || c == "\r" {
-                i = i + 1;
-                continue;
+            if c != " " && c != "\n" && c != "\r" && c != "\t" {
+                break;
             }
-            break;
+            i = i + 1;
         }
         self.i = i;
+        if self.jsonc && i < n && b[i] == "/" {
+            self.skip_comments()?;
+        }
+        return;
+    }
+
+    // Skips JSONC comments and the whitespace between them.
+    fn skip_comments() -> Result<(), JsonError> {
         while !self.at_end() {
             let c = self.cur();
             if c == " " || c == "\t" || c == "\n" || c == "\r" {
@@ -993,10 +795,10 @@ impl Parser {
             }
             if !closed {
                 self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
+                raise JsonError::Invalid { line: self.line, column: self.col };
             }
         }
-        return ();
+        return;
     }
 
     fn hex_val(byte c) -> int {
@@ -1030,24 +832,24 @@ impl Parser {
         }
         if cp <= 127 {
             out.push(cp as byte);
-            return ();
+            return;
         }
         if cp <= 2047 {
             out.push((n192 + (cp / n64)) as byte);
             out.push((n128 + (cp % n64)) as byte);
-            return ();
+            return;
         }
         if cp <= 65535 {
             out.push((n224 + (cp / n4096)) as byte);
             out.push((n128 + ((cp / n64) % n64)) as byte);
             out.push((n128 + (cp % n64)) as byte);
-            return ();
+            return;
         }
         out.push((n240 + (cp / n262144)) as byte);
         out.push((n128 + ((cp / n4096) % n64)) as byte);
         out.push((n128 + ((cp / n64) % n64)) as byte);
         out.push((n128 + (cp % n64)) as byte);
-        return ();
+        return;
     }
 
     fn parse_hex4() -> Result<int, JsonError> {
@@ -1056,12 +858,12 @@ impl Parser {
         while k < 4 {
             if self.at_end() {
                 self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
+                raise JsonError::Invalid { line: self.line, column: self.col };
             }
             let h = self.hex_val(self.cur());
             if h < 0 {
                 self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
+                raise JsonError::Invalid { line: self.line, column: self.col };
             }
             n = n * 16 + h;
             self.bump();
@@ -1080,35 +882,35 @@ impl Parser {
         self.bump();
         if c == "\"" {
             out.push("\"" as byte);
-            return ();
+            return;
         }
         if c == "\\" {
             out.push("\\" as byte);
-            return ();
+            return;
         }
         if c == "/" {
             out.push("/" as byte);
-            return ();
+            return;
         }
         if c == "b" {
             out.push(8 as byte);
-            return ();
+            return;
         }
         if c == "f" {
             out.push(12 as byte);
-            return ();
+            return;
         }
         if c == "n" {
             out.push(10 as byte);
-            return ();
+            return;
         }
         if c == "r" {
             out.push(13 as byte);
-            return ();
+            return;
         }
         if c == "t" {
             out.push(9 as byte);
-            return ();
+            return;
         }
         if c != "u" {
             self.mark_at(at);
@@ -1118,18 +920,18 @@ impl Parser {
         if cp >= 55296 && cp <= 56319 {
             if !self.peek_eq("\\") {
                 self.mark();
-            raise JsonError::Utf8 { line: self.line, column: self.col };
+                raise JsonError::Utf8 { line: self.line, column: self.col };
             }
             self.bump();
             if !self.peek_eq("u") {
                 self.mark();
-            raise JsonError::Utf8 { line: self.line, column: self.col };
+                raise JsonError::Utf8 { line: self.line, column: self.col };
             }
             self.bump();
             let low = self.parse_hex4()?;
             if low < 56320 || low > 57343 {
                 self.mark();
-            raise JsonError::Utf8 { line: self.line, column: self.col };
+                raise JsonError::Utf8 { line: self.line, column: self.col };
             }
             let n65536: int = 65536;
             let n1024: int = 1024;
@@ -1143,12 +945,39 @@ impl Parser {
         return self.push_cp(out, cp)?;
     }
 
+    // A string token at the cursor, its quotes included.
     fn parse_string() -> Result<string, JsonError> {
-        if !self.peek_eq("\"") {
+        let b = self.bytes;
+        let n = b.len();
+        let i = self.i;
+        if i >= n || b[i] != "\"" {
             self.mark();
             raise JsonError::Invalid { line: self.line, column: self.col };
         }
-        self.bump();
+        let start = i + 1;
+        i = start;
+        while i < n {
+            let c = b[i];
+            if c == "\"" || c == "\\" || c < " " {
+                break;
+            }
+            i = i + 1;
+        }
+        // No escape: a slice of the document between the quotes, which are
+        // ASCII, so the slice never splits a character.
+        if self.has_text && i < n && b[i] == "\"" {
+            self.i = i + 1;
+            return match slice_bytes(self.text, start, i) {
+                Result::Ok(s) => s,
+                Result::Err(_) => raise JsonError::Utf8 { line: self.line, column: self.col },
+            };
+        }
+        self.i = start;
+        return self.parse_escaped_string()?;
+    }
+
+    // The rest of a string token after its opening quote, escapes decoded.
+    fn parse_escaped_string() -> Result<string, JsonError> {
         let out: Vec<byte> = Vec::with_capacity(32);
         let b = self.bytes;
         let n = b.len();
@@ -1165,7 +994,7 @@ impl Parser {
             self.i = i;
             if i >= n {
                 self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
+                raise JsonError::Invalid { line: self.line, column: self.col };
             }
             let c = b[i];
             if c == "\"" {
@@ -1261,7 +1090,7 @@ impl Parser {
                 }
                 if i == exp_start {
                     self.mark_at(start);
-            raise JsonError::Number { line: self.line, column: self.col };
+                    raise JsonError::Number { line: self.line, column: self.col };
                 }
             }
         }
@@ -1286,114 +1115,282 @@ impl Parser {
         if scaled != 0.0 {
             if scaled * 2.0 == scaled {
                 self.mark_at(start);
-            raise JsonError::Number { line: self.line, column: self.col };
+                raise JsonError::Number { line: self.line, column: self.col };
             }
         }
         return scaled;
     }
 
-    fn parse_number() -> Result<int, JsonError> {
+    // `10^k` for `0 <= k <= 22`: every one is a double exactly.
+    static fn pow10(int k) -> float {
+        let r = 1.0;
+        let j = 0;
+        while j < k {
+            r = r * 10.0;
+            j = j + 1;
+        }
+        return r;
+    }
+
+    // The digits `start..end` as an int, or `-1` when they overflow one.
+    fn big_int(int start, int end) -> int {
+        let b = self.bytes;
+        let value = 0;
+        let i = start;
+        while i < end {
+            let d = (b[i] as int) - 48;
+            // Checked before multiplying: integer overflow panics.
+            if value > (9223372036854775807 - d) / 10 {
+                return -1;
+            }
+            value = value * 10 + d;
+            i = i + 1;
+        }
+        return value;
+    }
+
+    fn parse_number() -> Result<JsonValue, JsonError> {
+        let b = self.bytes;
+        let n = b.len();
         let line = self.line;
         let col = self.col;
         let start = self.i;
+        let i = start;
         let negative = false;
-        if !self.at_end() {
-            if self.cur() == "-" {
-                negative = true;
-                self.bump();
-            }
+        if i < n && b[i] == "-" {
+            negative = true;
+            i = i + 1;
         }
-        if !self.peek_digit() {
+        if i >= n || b[i] < "0" || b[i] > "9" {
+            self.i = i;
             self.mark();
             raise JsonError::Invalid { line: self.line, column: self.col };
         }
-        let ten: int = 10;
-        let value = 0;
-        let overflow = false;
-        if self.cur() == "0" {
-            self.bump();
-            if self.peek_digit() {
+        // Every digit, integer and fraction part, goes into `m` while there
+        // are at most 18 of them (`nd`); `fd` counts the fraction digits.
+        let m = 0;
+        let nd = 0;
+        let fd = 0;
+        if b[i] == "0" {
+            i = i + 1;
+            if i < n && b[i] >= "0" && b[i] <= "9" {
+                self.i = i;
                 self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
+                raise JsonError::Invalid { line: self.line, column: self.col };
             }
         } else {
-            let b = self.bytes;
-            let i = self.i;
-            let end = self.digits_end(i);
-            while i < end {
-                let d: int = (b[i] as int) - ("0" as byte as int);
-                if !overflow {
-                    // Check before multiplying: integer overflow panics.
-                    if value > (9223372036854775807 - d) / ten {
-                        overflow = true;
-                    } else {
-                        value = value * ten + d;
-                    }
+            while i < n {
+                let d = (b[i] as int) - 48;
+                if d < 0 || d > 9 {
+                    break;
+                }
+                if nd < 18 {
+                    m = m * 10 + d;
+                }
+                nd = nd + 1;
+                i = i + 1;
+            }
+        }
+        let is_float = false;
+        if i < n && b[i] == "." {
+            is_float = true;
+            i = i + 1;
+            let frac_start = i;
+            while i < n {
+                let d = (b[i] as int) - 48;
+                if d < 0 || d > 9 {
+                    break;
+                }
+                if nd < 18 {
+                    m = m * 10 + d;
+                    fd = fd + 1;
+                }
+                if nd > 0 || d != 0 {
+                    nd = nd + 1;
                 }
                 i = i + 1;
             }
-            self.i = end;
-        }
-        let is_float = false;
-        if self.peek_eq(".") {
-            is_float = true;
-            self.bump();
-            if !self.peek_digit() {
+            if i == frac_start {
+                self.i = i;
                 self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
+                raise JsonError::Invalid { line: self.line, column: self.col };
             }
-            self.i = self.digits_end(self.i);
         }
-        if !self.at_end() {
-            if self.cur() == "e" || self.cur() == "E" {
-                is_float = true;
-                self.bump();
-                if !self.at_end() {
-                    if self.cur() == "+" || self.cur() == "-" {
-                        self.bump();
-                    }
+        let exponent = 0;
+        let has_exp = false;
+        if i < n && (b[i] == "e" || b[i] == "E") {
+            is_float = true;
+            has_exp = true;
+            i = i + 1;
+            let exp_negative = false;
+            if i < n && (b[i] == "+" || b[i] == "-") {
+                exp_negative = b[i] == "-";
+                i = i + 1;
+            }
+            let exp_start = i;
+            while i < n {
+                let d = (b[i] as int) - 48;
+                if d < 0 || d > 9 {
+                    break;
                 }
-                if !self.peek_digit() {
-                    self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
+                if exponent < 100000 {
+                    exponent = exponent * 10 + d;
                 }
-                self.i = self.digits_end(self.i);
+                i = i + 1;
+            }
+            if i == exp_start {
+                self.i = i;
+                self.mark();
+                raise JsonError::Invalid { line: self.line, column: self.col };
+            }
+            if exp_negative {
+                exponent = 0 - exponent;
             }
         }
-        let end = self.i;
-        if is_float || overflow {
-            let f = self.parse_float_slice(start, end, line, col)?;
-            return self.store.add(3, false, 0, f, "", "");
-        }
-        if negative {
-            if value != 0 {
-                value = 0 - value;
+        self.i = i;
+        if !is_float {
+            if nd <= 18 {
+                return JsonValue::from_int(
+                    if negative {
+                        0 - m
+                    } else {
+                        m
+                    },
+                );
+            }
+            // 19 digits or more: an int while it fits, else a float.
+            let big = self.big_int(
+                if negative {
+                    start + 1
+                } else {
+                    start
+                },
+                i,
+            );
+            if big >= 0 {
+                return JsonValue::from_int(
+                    if negative {
+                        0 - big
+                    } else {
+                        big
+                    },
+                );
             }
         }
-        return self.store.add(2, false, value, 0.0, "", "");
+        // Up to 15 digits times an exact power of ten: one correctly
+        // rounded operation (Clinger's fast path).
+        let e = exponent - fd;
+        if nd <= 15 && e >= 0 - 22 && e <= 22 {
+            let x = if e < 0 {
+                (m as float) / Parser::pow10(0 - e)
+            } else {
+                (m as float) * Parser::pow10(e)
+            };
+            return JsonValue::from_float(
+                if negative {
+                    0.0 - x
+                } else {
+                    x
+                },
+            );
+        }
+        let f = self.parse_float_slice(start, i, line, col)?;
+        return JsonValue::from_float(f);
     }
 
-    fn parse_literal(string lit, int tag, bool flag) -> Result<int, JsonError> {
-        let b = to_bytes(lit);
+    fn parse_literal(string lit, int tag, bool flag) -> Result<JsonValue, JsonError> {
+        let b = self.bytes;
+        let n = b.len();
         let k = 0;
-        while k < b.len() {
-            if !self.peek_eq(b[k]) {
-                self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
+        let ok = true;
+        while k < lit.len() {
+            if self.i >= n || b[self.i] != lit[k] {
+                ok = false;
+                break;
             }
-            self.bump();
+            self.i = self.i + 1;
             k = k + 1;
         }
-        return self.store.add(tag, flag, 0, 0.0, "", "");
-    }
-
-    pub fn parse_value() -> Result<int, JsonError> {
-        self.skip_ws()?;
-        if self.at_end() {
+        if !ok {
             self.mark();
             raise JsonError::Invalid { line: self.line, column: self.col };
         }
-        let c = self.cur();
+        if tag == 0 {
+            return JsonValue::null();
+        }
+        return JsonValue::from_bool(flag);
+    }
+
+    // The member index of an object with `ks.len() >= INDEXED` members.
+    static fn index_members(Vec<string> ks, Vec<JsonValue> vs) -> Kids {
+        let table = ki_table(ks.len());
+        let hashes: Vec<int> = Vec::with_capacity(ks.len());
+        let live: Vec<int> = Vec::with_capacity(ks.len());
+        let slots: Vec<int> = Vec::with_capacity(ks.len());
+        let k = 0;
+        while k < ks.len() {
+            let key = ks[k];
+            let h = key.hash();
+            let s = ki_probe(table, hashes, h, -1);
+            while s >= 0 && ks[slots[s]] != key {
+                s = ki_probe(table, hashes, h, s);
+            }
+            // A repeated name keeps its first member.
+            if s < 0 {
+                let _ = ki_insert(table, hashes, live, h);
+                slots.push(k);
+            }
+            k = k + 1;
+        }
+        return Kids::Indexed(ks, vs, table, hashes, slots);
+    }
+
+    // The first offset at or after `i` that is not JSON whitespace.
+    static fn ws_end(Vec<byte> b, int n, int i) -> int {
+        while i < n {
+            let c = b[i];
+            if c != " " && c != "\n" && c != "\r" && c != "\t" {
+                break;
+            }
+            i = i + 1;
+        }
+        return i;
+    }
+
+    // Skips whitespace (and JSONC comments) from offset `i`; the cursor
+    // ends on the next token.
+    fn skip_from(Vec<byte> b, int n, int i) -> Result<(), JsonError> {
+        i = Parser::ws_end(b, n, i);
+        self.i = i;
+        if self.jsonc && i < n && b[i] == "/" {
+            self.skip_comments()?;
+        }
+        return;
+    }
+
+    pub fn parse_value() -> Result<JsonValue, JsonError> {
+        let b = self.bytes;
+        let n = b.len();
+        self.skip_from(b, n, self.i)?;
+        let i = self.i;
+        if i >= n {
+            self.mark();
+            raise JsonError::Invalid { line: self.line, column: self.col };
+        }
+        let c = b[i];
+        if c == "\"" {
+            let s = self.parse_string()?;
+            return JsonValue::from_string(s);
+        }
+        if c == "-" || (c >= "0" && c <= "9") {
+            return self.parse_number()?;
+        }
+        if c == "[" {
+            return self.parse_array(b, n)?;
+        }
+        if c == "{" {
+            return self.parse_object(b, n)?;
+        }
         if c == "n" {
             return self.parse_literal("null", 0, false)?;
         }
@@ -1403,108 +1400,104 @@ impl Parser {
         if c == "f" {
             return self.parse_literal("false", 1, false)?;
         }
-        if c == "\"" {
-            let s = self.parse_string()?;
-            return self.store.add(4, false, 0, 0.0, s, "");
-        }
-        if c == "-" || (c >= "0" && c <= "9") {
-            return self.parse_number()?;
-        }
-        if c == "[" {
-            self.bump();
-            self.skip_ws()?;
-            let arr = self.store.add(5, false, 0, 0.0, "", "");
-            if self.peek_eq("]") {
-                self.bump();
-                return arr;
-            }
-            let count = 0;
-            while true {
-                let kid = self.parse_value()?;
-                self.store.attach(arr, kid);
-                count = count + 1;
-                self.skip_ws()?;
-                if self.peek_eq(",") {
-                    self.bump();
-                    self.skip_ws()?;
-                    if self.peek_eq("]") {
-                        if self.jsonc {
-                            self.bump();
-                            break;
-                        }
-                        self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
-                    }
-                    continue;
-                }
-                if self.peek_eq("]") {
-                    self.bump();
-                    break;
-                }
-                self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
-            }
-            self.store.ints[arr] = count;
-            if count >= INDEXED {
-                self.store.index_array(arr);
-            }
-            return arr;
-        }
-        if c == "{" {
-            self.bump();
-            self.skip_ws()?;
-            let obj = self.store.add(6, false, 0, 0.0, "", "");
-            if self.peek_eq("}") {
-                self.bump();
-                return obj;
-            }
-            let count = 0;
-            while true {
-                self.skip_ws()?;
-                if !self.peek_eq("\"") {
-                    self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
-                }
-                let key = self.parse_string()?;
-                self.skip_ws()?;
-                if !self.peek_eq(":") {
-                    self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
-                }
-                self.bump();
-                let kid = self.parse_value()?;
-                self.store.keys[kid] = key;
-                self.store.attach(obj, kid);
-                count = count + 1;
-                self.skip_ws()?;
-                if self.peek_eq(",") {
-                    self.bump();
-                    self.skip_ws()?;
-                    if self.peek_eq("}") {
-                        if self.jsonc {
-                            self.bump();
-                            break;
-                        }
-                        self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
-                    }
-                    continue;
-                }
-                if self.peek_eq("}") {
-                    self.bump();
-                    break;
-                }
-                self.mark();
-            raise JsonError::Invalid { line: self.line, column: self.col };
-            }
-            self.store.ints[obj] = count;
-            if count >= INDEXED {
-                self.store.index_object(obj);
-            }
-            return obj;
-        }
         self.mark();
+        raise JsonError::Invalid { line: self.line, column: self.col };
+    }
+
+    // An array at the cursor (on its `[`).
+    fn parse_array(Vec<byte> b, int n) -> Result<JsonValue, JsonError> {
+        let xs: Vec<JsonValue> = Vec::new();
+        self.skip_from(b, n, self.i + 1)?;
+        if self.i < n && b[self.i] == "]" {
+            self.i = self.i + 1;
+            return JsonValue::container(5, Kids::Arr(xs));
+        }
+        let failed = false;
+        while true {
+            xs.push(self.parse_value()?);
+            self.skip_from(b, n, self.i)?;
+            let i = self.i;
+            if i < n && b[i] == "," {
+                self.skip_from(b, n, i + 1)?;
+                if self.i < n && b[self.i] == "]" {
+                    if self.jsonc {
+                        self.i = self.i + 1;
+                        break;
+                    }
+                    failed = true;
+                    break;
+                }
+                continue;
+            }
+            if i < n && b[i] == "]" {
+                self.i = i + 1;
+                break;
+            }
+            failed = true;
+            break;
+        }
+        if failed {
+            self.mark();
             raise JsonError::Invalid { line: self.line, column: self.col };
+        }
+        return JsonValue::container(5, Kids::Arr(xs));
+    }
+
+    // An object at the cursor (on its `{`).
+    fn parse_object(Vec<byte> b, int n) -> Result<JsonValue, JsonError> {
+        let ks: Vec<string> = Vec::new();
+        let vs: Vec<JsonValue> = Vec::new();
+        self.skip_from(b, n, self.i + 1)?;
+        if self.i < n && b[self.i] == "}" {
+            self.i = self.i + 1;
+            return JsonValue::container(6, Kids::Obj(ks, vs));
+        }
+        let failed = false;
+        while true {
+            self.skip_from(b, n, self.i)?;
+            if self.i >= n || b[self.i] != "\"" {
+                failed = true;
+                break;
+            }
+            ks.push(self.parse_string()?);
+            self.skip_from(b, n, self.i)?;
+            if self.i >= n || b[self.i] != ":" {
+                failed = true;
+                break;
+            }
+            self.i = self.i + 1;
+            vs.push(self.parse_value()?);
+            self.skip_from(b, n, self.i)?;
+            let i = self.i;
+            if i < n && b[i] == "," {
+                self.skip_from(b, n, i + 1)?;
+                if self.i < n && b[self.i] == "}" {
+                    if self.jsonc {
+                        self.i = self.i + 1;
+                        break;
+                    }
+                    failed = true;
+                    break;
+                }
+                continue;
+            }
+            if i < n && b[i] == "}" {
+                self.i = i + 1;
+                break;
+            }
+            failed = true;
+            break;
+        }
+        if failed {
+            self.mark();
+            raise JsonError::Invalid { line: self.line, column: self.col };
+        }
+        let kids = if ks.len() >= INDEXED {
+            Parser::index_members(ks, vs)
+        } else {
+            Kids::Obj(ks, vs)
+        };
+        return JsonValue::container(6, kids);
     }
 }
 
@@ -1584,16 +1577,23 @@ impl Json {
     /// assert!(v.at(1).map_or(false, fn (JsonValue x) => x.is_float()));
     /// ```
     pub fn decode(Vec<byte> bytes) -> Result<JsonValue, JsonError> {
-        let jsonc = self.mode == 1;
-        let guess = bytes.len() / 8;
-        let p = new Parser(bytes, 0, 1, 1, Store::with_capacity(guess), jsonc);
+        return match from_bytes(bytes) {
+            Result::Ok(text) => self.run(bytes, text, true)?,
+            Result::Err(_) => self.run(bytes, "", false)?,
+        };
+    }
+
+    // Decodes `bytes`; `text` is the same document as a string when
+    // `has_text`.
+    fn run(Vec<byte> bytes, string text, bool has_text) -> Result<JsonValue, JsonError> {
+        let p = new Parser(bytes, text, has_text, 0, 1, 1, self.mode == 1);
         let root = p.parse_value()?;
         p.skip_ws()?;
         if !p.at_end() {
             p.mark();
             raise JsonError::Invalid { line: p.line, column: p.col };
         }
-        return JsonValue::wrap(p.store, root);
+        return root;
     }
 
     /// Encodes `value` as a compact JSON `string`: `encode`, then the bytes
@@ -1611,6 +1611,6 @@ impl Json {
 
     /// Decodes one JSON document from a string; same as `decode` on its bytes.
     pub fn decode_str(string s) -> Result<JsonValue, JsonError> {
-        return self.decode(to_bytes(s))?;
+        return self.run(to_bytes(s), s, true)?;
     }
 }

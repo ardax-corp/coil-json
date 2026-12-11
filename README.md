@@ -54,7 +54,7 @@ Reading a decoded value:
 | `as_str()` / `as_int()` / `as_float()` / `as_bool()` | the value when it has that type, else `None` |
 | `array_len()` / `object_len()` | child counts |
 
-`JsonValue` is a class (not an enum). Coil named modules do not unify recursive `Vec<JsonValue>` (`JsonValue` vs `json::JsonValue`), and `FFIType` already owns `Bool`/`Int`/`Float`/`String`. The tree is an arena of primitive vecs; a `JsonValue` is a `(store, idx)` handle.
+`JsonValue` is a class (not an enum), since `FFIType` already owns `Bool`/`Int`/`Float`/`String`. Each value owns its children: arrays hold a `Vec<JsonValue>`, objects hold key and value vecs, and objects with 32 or more members also get a hash index for `get`.
 
 Object representation: ordered children. Each object member is a child node whose `keys[child]` is the member name. Duplicates are kept in encounter order. Not a HashMap.
 

@@ -50,7 +50,7 @@ let encoded = j.encode(v)?;
 
 ### JsonValue
 
-`JsonValue` is a class plus arena handle, not an enum. The tree is an arena of primitive vecs. A `JsonValue` is a `(store, idx)` handle. Named-module recursive `Vec<JsonValue>` does not unify (`JsonValue` vs `json::JsonValue`).
+`JsonValue` is a class, not an enum. Each value owns its children: arrays hold a `Vec<JsonValue>`, objects hold key and value vecs, and objects with 32 or more members also get a hash index, so `get` stays fast on wide objects.
 
 Scalar constructors:
 
