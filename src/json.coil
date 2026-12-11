@@ -1360,6 +1360,12 @@ impl Parser {
     // Skips whitespace (and JSONC comments) from offset `i`; the cursor
     // ends on the next token.
     fn skip_from(Vec<byte> b, int n, int i) -> Result<(), JsonError> {
+        // Most tokens follow no whitespace: a byte above the space that
+        // opens no comment is the token itself.
+        if i < n && b[i] > " " && b[i] != "/" {
+            self.i = i;
+            return;
+        }
         i = Parser::ws_end(b, n, i);
         self.i = i;
         if self.jsonc && i < n && b[i] == "/" {
